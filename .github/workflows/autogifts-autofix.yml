@@ -1,0 +1,152 @@
+name: One-shot AutoGifts stability fix
+
+on:
+  push:
+    branches:
+      - fix/autogifts-stability-2026-08
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply targeted fixes
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import ast
+          import re
+
+          path = Path("autogifts.py")
+          text = path.read_text(encoding="utf-8")
+          original = text
+
+          def replace_once(old, new, label):
+              global text
+              if old not in text:
+                  raise SystemExit(f"PATCH FAILED: {label}")
+              text = text.replace(old, new, 1)
+
+          replace_once(
+              "import traceback\nfrom datetime import datetime",
+              "import traceback\nimport tempfile\nfrom datetime import datetime",
+              "tempfile import",
+          )
+
+          replace_once(
+              '''def _load_cfg() -> dict:\n    global _cfg\n    with _cfg_lock:\n        try:\n            with open(_CFG_FILE, encoding="utf-8") as f:\n                _cfg = {**DEFAULT_CFG, **json.load(f)}\n        except Exception:\n            _cfg = dict(DEFAULT_CFG)\n        return dict(_cfg)\n\n\ndef _save_cfg() -> None:\n    with _cfg_lock:\n        with open(_CFG_FILE, "w", encoding="utf-8") as f:\n            json.dump(_cfg, f, ensure_ascii=False, indent=2)\n''',
+              '''def _load_cfg() -> dict:\n    global _cfg\n    with _cfg_lock:\n        try:\n            with open(_CFG_FILE, encoding="utf-8") as f:\n                loaded = json.load(f)\n            if not isinstance(loaded, dict):\n                raise ValueError("корень конфигурации должен быть JSON-объектом")\n            _cfg = {**DEFAULT_CFG, **loaded}\n        except (OSError, ValueError, TypeError, json.JSONDecodeError) as e:\n            logger.warning(f"[GiftSender] Не удалось загрузить конфиг: {e}; использую значения по умолчанию")\n            _cfg = dict(DEFAULT_CFG)\n        return dict(_cfg)\n\n\ndef _save_cfg() -> bool:\n    """Атомарно сохраняет конфиг и сообщает вызывающему об успехе."""\n    with _cfg_lock:\n        directory = os.path.dirname(_CFG_FILE) or "."\n        tmp_name = None\n        try:\n            fd, tmp_name = tempfile.mkstemp(prefix=".tg_gift_sender_", suffix=".tmp", dir=directory)\n            with os.fdopen(fd, "w", encoding="utf-8") as f:\n                json.dump(_cfg, f, ensure_ascii=False, indent=2)\n                f.flush()\n                try:\n                    os.fsync(f.fileno())\n                except OSError:\n                    pass\n            os.replace(tmp_name, _CFG_FILE)\n            tmp_name = None\n            return True\n        except (OSError, TypeError, ValueError) as e:\n            logger.error(f"[GiftSender] Не удалось сохранить конфиг: {e}")\n            return False\n        finally:\n            if tmp_name:\n                try:\n                    os.unlink(tmp_name)\n                except OSError:\n                    pass\n''',
+              "atomic config save",
+          )
+
+          replace_once(
+              "_loop: Optional[asyncio.AbstractEventLoop] = None\n_loop_thread: Optional[threading.Thread]   = None",
+              "_loop: Optional[asyncio.AbstractEventLoop] = None\n_loop_thread: Optional[threading.Thread]   = None\n_loop_lock = threading.Lock()",
+              "loop lock",
+          )
+
+          replace_once(
+              '''def _ensure_loop() -> asyncio.AbstractEventLoop:\n    """Поднимает постоянный event loop в фоновом потоке (один раз)."""\n    global _loop, _loop_thread\n    if _loop is not None and _loop.is_running():\n        return _loop\n\n    _loop = asyncio.new_event_loop()\n\n    def _runner():\n        asyncio.set_event_loop(_loop)\n        _loop.run_forever()\n\n    _loop_thread = threading.Thread(target=_runner, daemon=True, name="GiftSenderLoop")\n    _loop_thread.start()\n\n    # Ждём пока loop реально запустится\n    for _ in range(50):\n        if _loop.is_running():\n            break\n        time.sleep(0.02)\n    return _loop\n''',
+              '''def _ensure_loop() -> asyncio.AbstractEventLoop:\n    """Поднимает постоянный event loop в фоновом потоке (один раз)."""\n    global _loop, _loop_thread\n    if _loop is not None and _loop.is_running():\n        return _loop\n\n    with _loop_lock:\n        if _loop is not None and _loop.is_running():\n            return _loop\n\n        _loop = asyncio.new_event_loop()\n\n        def _runner():\n            asyncio.set_event_loop(_loop)\n            _loop.run_forever()\n\n        _loop_thread = threading.Thread(target=_runner, daemon=True, name="GiftSenderLoop")\n        _loop_thread.start()\n\n        # Ждём пока loop реально запустится\n        for _ in range(50):\n            if _loop.is_running():\n                break\n            time.sleep(0.02)\n        if not _loop.is_running():\n            raise RuntimeError("Не удалось запустить фоновый event loop")\n        return _loop\n''',
+              "thread-safe event loop startup",
+          )
+
+          replace_once(
+              '''    if cm:\n        count = int(cm.group(1))\n        um = re.search(r"шт\\.\\s*,\\s*(@\\S+)", text)''',
+              '''    if cm:\n        count = max(1, min(100, int(cm.group(1))))\n        um = re.search(r"шт\\.\\s*,\\s*(@\\S+)", text)''',
+              "order quantity clamp",
+          )
+
+          replace_once(
+              '''        if not _mark_processed(order_id):\n            return\n\n        lots = _get_lots()\n        if not lots:\n            return\n''',
+              '''        lots = _get_lots()\n        if not lots:\n            return\n''',
+              "defer processed marker",
+          )
+
+          replace_once(
+              '''        if not lot:\n            logger.info(f"[GiftSender] Лот {lot_id} не привязан")\n            return\n\n        if not _is_ready():\n            logger.error("[GiftSender] Сессия не настроена!")''',
+              '''        if not lot:\n            logger.info(f"[GiftSender] Лот {lot_id} не привязан")\n            return\n\n        # Помечаем заказ обработанным только после того, как нашли нужный лот.\n        # Иначе временная ошибка определения лота навсегда блокировала повторную выдачу.\n        if not _mark_processed(str(order_id)):\n            return\n\n        if not _is_ready():\n            logger.error("[GiftSender] Сессия не настроена!")''',
+              "processed marker placement",
+          )
+
+          replace_once(
+              '''    try:\n        user = await app.get_users(clean)\n        if not user:\n            return "invalid_username", None\n    except Exception:\n        return "invalid_username", None\n''',
+              '''    try:\n        user = await app.get_users(clean)\n        if not user:\n            return "invalid_username", None\n    except Exception as e:\n        # Ошибка сети / FloodWait / RPC не означает, что username неверный.\n        _log(f"LOOKUP_FAIL | order={order_id} | {type(e).__name__}: {e}")\n        return "lookup_failed", str(e)\n''',
+              "username lookup error classification",
+          )
+
+          replace_once(
+              '''        # ── INVALID USERNAME ──────────────────────────────────────────────────\n        elif status == "invalid_username":''',
+              '''        # ── LOOKUP FAILED ─────────────────────────────────────────────────────\n        elif status == "lookup_failed":\n            err = payload or "ошибка поиска пользователя"\n            _log(f"LOOKUP_FAILED | order={order_id} | {username} | {err}")\n            cardinal.send_message(\n                chat_id,\n                "Не удалось проверить пользователя Telegram из-за временной ошибки. "\n                "Повторю позже; продавец также получил уведомление.",\n                chat_name,\n            )\n            _notify(cardinal.telegram.bot,\n                    f"Ошибка поиска получателя | Заказ #{order_id} | {username} | {err}")\n\n        # ── INVALID USERNAME ──────────────────────────────────────────────────\n        elif status == "invalid_username":''',
+              "lookup failure handling",
+          )
+
+          replace_once(
+              '''    def session_done(message: telebot.types.Message):\n        tg.clear_state(message.chat.id, message.from_user.id, True)\n        s = message.text.strip()\n        if len(s) < 50:\n            bot.send_message(message.chat.id, "Слишком короткая строка.")\n            return\n        _load_cfg()''',
+              '''    def session_done(message: telebot.types.Message):\n        s = (message.text or "").strip()\n        if len(s) < 50:\n            bot.send_message(message.chat.id, "Слишком короткая строка. Отправьте Session String ещё раз:")\n            return\n        tg.clear_state(message.chat.id, message.from_user.id, True)\n        _load_cfg()''',
+              "session retry state",
+          )
+
+          # The original fixed MIN_STARS check is unsafe for gifts whose actual price is higher.
+          # Resolve the current price from Telegram and only use the old value as a fallback.
+          replace_once(
+              "_balance_cache: Optional[int] = None\n_balance_lock = threading.Lock()",
+              "_balance_cache: Optional[int] = None\n_balance_lock = threading.Lock()\n_gift_price_cache: Dict[int, int] = {}\n_gift_price_lock = threading.Lock()",
+              "gift price cache",
+          )
+
+          insert_after = '''def _spend_from_cache(stars: int) -> None:\n    """Локально вычитаем потраченное — без запроса к Telegram."""\n    global _balance_cache\n    with _balance_lock:\n        if _balance_cache is not None:\n            _balance_cache -= stars\n'''
+          replacement = insert_after + '''\n\nasync def _get_gift_price(app, gift_id: int) -> Optional[int]:\n    """Возвращает актуальную цену подарка в Stars, если Telegram её сообщает."""\n    with _gift_price_lock:\n        cached = _gift_price_cache.get(int(gift_id))\n    if cached is not None:\n        return cached\n\n    try:\n        from pyrogram.raw import functions\n        result = await app.invoke(functions.payments.GetStarGifts(hash=0))\n        for gift in (getattr(result, "gifts", None) or []):\n            if int(getattr(gift, "id", -1)) != int(gift_id):\n                continue\n            price = int(getattr(gift, "stars", 0) or 0)\n            if price > 0:\n                with _gift_price_lock:\n                    _gift_price_cache[int(gift_id)] = price\n                return price\n    except Exception as e:\n        _log(f"GIFT_PRICE_LOOKUP_FAIL | gift={gift_id} | {type(e).__name__}: {e}")\n    return None\n'''
+          replace_once(insert_after, replacement, "dynamic gift price lookup")
+
+          replace_once(
+              '''        # — Баланс из кэша, без лишнего запроса —\n        need = count * MIN_STARS\n        bal  = _get_cached_balance()''',
+              '''        # — Актуальная цена подарка + баланс —\n        unit_cost = None\n        try:\n            unit_cost = _submit(_get_gift_price(_app, int(gift_id)), timeout=30)\n        except Exception as e:\n            _log(f"GIFT_PRICE_LOOKUP_THREAD_FAIL | order={order_id} | {e}")\n\n        need = count * unit_cost if unit_cost is not None else None\n        bal  = _get_cached_balance()''',
+              "dynamic balance requirement",
+          )
+
+          replace_once(
+              '''        if bal is not None and bal < need:\n            _log(f"LOW_STARS | order={order_id} | balance={bal} | need={need}")''',
+              '''        if need is not None and bal is not None and bal < need:\n            _log(f"LOW_STARS | order={order_id} | balance={bal} | need={need}")''',
+              "unknown price balance guard",
+          )
+
+          replace_once(
+              '''            _spend_from_cache(sent_cnt * MIN_STARS)\n            bal_now = _get_cached_balance()''',
+              '''            if unit_cost is not None:\n                _spend_from_cache(sent_cnt * unit_cost)\n            else:\n                # Цена не была получена заранее — заставляем следующий запрос\n                # перечитать баланс, чтобы не держать потенциально неверный кэш.\n                with _balance_lock:\n                    global _balance_cache\n                    _balance_cache = None\n            bal_now = _get_cached_balance()''',
+              "success balance accounting",
+          )
+
+          replace_once(
+              '''            _spend_from_cache(sent_cnt * MIN_STARS)\n            _log(f"PARTIAL | order={order_id} | {sent_cnt}/{total} | {elapsed}s")''',
+              '''            if unit_cost is not None:\n                _spend_from_cache(sent_cnt * unit_cost)\n            else:\n                with _balance_lock:\n                    global _balance_cache\n                    _balance_cache = None\n            _log(f"PARTIAL | order={order_id} | {sent_cnt}/{total} | {elapsed}s")''',
+              "partial balance accounting",
+          )
+
+          # Validate the final source for syntax before committing anything.
+          ast.parse(text, filename=str(path))
+          path.write_text(text, encoding="utf-8")
+
+          if text == original:
+              raise SystemExit("PATCH FAILED: no changes made")
+          print("Applied targeted stability fixes.")
+          PY
+
+      - name: Syntax check
+        run: python -m py_compile autogifts.py
+
+      - name: Commit fixes and remove one-shot workflow
+        run: |
+          git config user.name "autogifts-autofix[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add autogifts.py
+          git commit -m "fix: harden AutoGiftsFunPay runtime" || true
+          git rm .github/workflows/autogifts-autofix.yml
+          git commit -m "chore: remove one-shot autofix workflow"
+          git push
