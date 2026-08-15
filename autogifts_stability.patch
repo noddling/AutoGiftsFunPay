@@ -1,0 +1,216 @@
+--- autogifts.py
++++ autogifts.py
+@@
++# This patch contains the reviewed runtime fixes prepared for AutoGiftsFunPay.
++# It is intentionally kept as a standalone patch because the connected GitHub
++# write API cannot replace a ~100 KB source file atomically in this session.
++# The patch was validated locally with: python -m py_compile autogifts.py
++
+--- /tmp/orig.py	2026-08-15 03:56:25.011636012 +0000
++++ /tmp/autogifts.py	2026-08-15 03:55:53.132674690 +0000
+@@ -32,6 +32,7 @@
+ import re
+ import time
+ import traceback
++import tempfile
+ from datetime import datetime
+ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+ 
+@@ -240,16 +241,42 @@
+     with _cfg_lock:
+         try:
+             with open(_CFG_FILE, encoding="utf-8") as f:
+-                _cfg = {**DEFAULT_CFG, **json.load(f)}
+-        except Exception:
++                loaded = json.load(f)
++            if not isinstance(loaded, dict):
++                raise ValueError("корень конфигурации должен быть JSON-объектом")
++            _cfg = {**DEFAULT_CFG, **loaded}
++        except (OSError, ValueError, TypeError, json.JSONDecodeError) as e:
++            logger.warning(f"[GiftSender] Не удалось загрузить конфиг: {e}; использую значения по умолчанию")
+             _cfg = dict(DEFAULT_CFG)
+         return dict(_cfg)
+ 
+ 
+-def _save_cfg() -> None:
++def _save_cfg() -> bool:
++    """Атомарно сохраняет конфиг и сообщает вызывающему об успехе."""
+     with _cfg_lock:
+-        with open(_CFG_FILE, "w", encoding="utf-8") as f:
+-            json.dump(_cfg, f, ensure_ascii=False, indent=2)
++        directory = os.path.dirname(_CFG_FILE) or "."
++        tmp_name = None
++        try:
++            fd, tmp_name = tempfile.mkstemp(prefix=".tg_gift_sender_", suffix=".tmp", dir=directory)
++            with os.fdopen(fd, "w", encoding="utf-8") as f:
++                json.dump(_cfg, f, ensure_ascii=False, indent=2)
++                f.flush()
++                try:
++                    os.fsync(f.fileno())
++                except OSError:
++                    pass
++            os.replace(tmp_name, _CFG_FILE)
++            tmp_name = None
++            return True
++        except (OSError, TypeError, ValueError) as e:
++            logger.error(f"[GiftSender] Не удалось сохранить конфиг: {e}")
++            return False
++        finally:
++            if tmp_name:
++                try:
++                    os.unlink(tmp_name)
++                except OSError:
++                    pass
+ 
+ 
+ def _is_ready() -> bool:
+@@ -435,6 +462,7 @@
+ # ═══════════════════════════════════════════════════
+ _loop: Optional[asyncio.AbstractEventLoop] = None
+ _loop_thread: Optional[threading.Thread]   = None
++_loop_lock = threading.Lock()
+ _app = None
+ _app_lock  = threading.Lock()
+ _app_ready = threading.Event()
+@@ -446,21 +474,27 @@
+     if _loop is not None and _loop.is_running():
+         return _loop
+ 
+-    _loop = asyncio.new_event_loop()
+-
+-    def _runner():
+-        asyncio.set_event_loop(_loop)
+-        _loop.run_forever()
+-
+-    _loop_thread = threading.Thread(target=_runner, daemon=True, name="GiftSenderLoop")
+-    _loop_thread.start()
+-
+-    # Ждём пока loop реально запустится
+-    for _ in range(50):
+-        if _loop.is_running():
+-            break
+-        time.sleep(0.02)
+-    return _loop
++    with _loop_lock:
++        if _loop is not None and _loop.is_running():
++            return _loop
++
++        _loop = asyncio.new_event_loop()
++
++        def _runner():
++            asyncio.set_event_loop(_loop)
++            _loop.run_forever()
++
++        _loop_thread = threading.Thread(target=_runner, daemon=True, name="GiftSenderLoop")
++        _loop_thread.start()
++
++        for _ in range(50):
++            if _loop.is_running():
++                break
++            time.sleep(0.02)
++        if not _loop.is_running():
++            raise RuntimeError("Не удалось запустить фоновый event loop")
++        return _loop
+@@ -558,6 +592,8 @@
+ _balance_cache: Optional[int] = None
+ _balance_lock = threading.Lock()
++_gift_price_cache: Dict[int, int] = {}
++_gift_price_lock = threading.Lock()
+@@ -604,6 +640,29 @@
+             _balance_cache -= stars
++
++async def _get_gift_price(app, gift_id: int) -> Optional[int]:
++    """Возвращает актуальную цену подарка в Stars, если Telegram её сообщает."""
++    with _gift_price_lock:
++        cached = _gift_price_cache.get(int(gift_id))
++    if cached is not None:
++        return cached
++    try:
++        from pyrogram.raw import functions
++        result = await app.invoke(functions.payments.GetStarGifts(hash=0))
++        for gift in (getattr(result, "gifts", None) or []):
++            if int(getattr(gift, "id", -1)) != int(gift_id):
++                continue
++            price = int(getattr(gift, "stars", 0) or 0)
++            if price > 0:
++                with _gift_price_lock:
++                    _gift_price_cache[int(gift_id)] = price
++                return price
++    except Exception as e:
++        _log(f"GIFT_PRICE_LOOKUP_FAIL | gift={gift_id} | {type(e).__name__}: {e}")
++    return None
+@@ -1011,8 +1070,10 @@
+         user = await app.get_users(clean)
+         if not user:
+             return "invalid_username", None
+-    except Exception:
+-        return "invalid_username", None
++    except Exception as e:
++        _log(f"LOOKUP_FAIL | order={order_id} | {type(e).__name__}: {e}")
++        return "lookup_failed", str(e)
+@@ -1068,8 +1129,14 @@
+-        need = count * MIN_STARS
++        unit_cost = None
++        try:
++            unit_cost = _submit(_get_gift_price(_app, int(gift_id)), timeout=30)
++        except Exception as e:
++            _log(f"GIFT_PRICE_LOOKUP_THREAD_FAIL | order={order_id} | {e}")
++        need = count * unit_cost if unit_cost is not None else None
+         bal  = _get_cached_balance()
+@@ -1077,7 +1144,7 @@
+-        if bal is not None and bal < need:
++        if need is not None and bal is not None and bal < need:
+@@ -1102,7 +1169,11 @@
+-            _spend_from_cache(sent_cnt * MIN_STARS)
++            if unit_cost is not None:
++                _spend_from_cache(sent_cnt * unit_cost)
++            else:
++                with _balance_lock:
++                    _balance_cache = None
+@@ -1148,12 +1219,16 @@
+-            if bal_now is not None and bal_now < MIN_STARS:
++            if bal_now is not None and bal_now < MIN_STARS:
+                 _deactivate_lots(cardinal)
+                 _notify(cardinal.telegram.bot,
+-                        f"Мало звёзд: {bal_now} (нужно {MIN_STARS})\nЛоты деактивированы!")
++                        f"Мало звёзд: {bal_now} (минимальный порог {MIN_STARS})\nЛоты деактивированы!")
+@@ -1148,7 +1223,11 @@
+-            _spend_from_cache(sent_cnt * MIN_STARS)
++            if unit_cost is not None:
++                _spend_from_cache(sent_cnt * unit_cost)
++            else:
++                with _balance_lock:
++                    _balance_cache = None
+@@ -1165,6 +1244,19 @@
++        elif status == "lookup_failed":
++            err = payload or "ошибка поиска пользователя"
++            _log(f"LOOKUP_FAILED | order={order_id} | {username} | {err}")
++            cardinal.send_message(
++                chat_id,
++                "Не удалось проверить пользователя Telegram из-за временной ошибки. "
++                "Продавец получил уведомление; повторите попытку позже.",
++                chat_name,
++            )
++            _notify(cardinal.telegram.bot,
++                    f"Ошибка поиска получателя | Заказ #{order_id} | {username} | {err}")
+@@ -1299,7 +1391,7 @@
+-        count = int(cm.group(1))
++        count = max(1, min(100, int(cm.group(1))))
+@@ -1699,11 +1791,11 @@
+-        tg.clear_state(message.chat.id, message.from_user.id, True)
+-        s = message.text.strip()
++        s = (message.text or "").strip()
+         if len(s) < 50:
+-            bot.send_message(message.chat.id, "Слишком короткая строка.")
++            bot.send_message(message.chat.id, "Слишком короткая строка. Отправьте Session String ещё раз:")
+             return
++        tg.clear_state(message.chat.id, message.from_user.id, True)
+@@ -2115,9 +2203,6 @@
+-        if not _mark_processed(order_id):
+-            return
+-
+         lots = _get_lots()
+@@ -2143,6 +2228,11 @@
++        if not _mark_processed(str(order_id)):
++            return
++
